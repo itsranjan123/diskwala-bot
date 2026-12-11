@@ -1,13 +1,39 @@
 import os
 import re
-import json
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
-from urllib.parse import quote
 import telebot
-from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton, BotCommand
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise ValueError("BOT_TOKEN environment variable is missing!")
+
 bot = telebot.TeleBot(BOT_TOKEN)
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"DiskWala Bot is running!")
+
+    def log_message(self, format, *args):
+        return
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+try:
+    bot.set_my_commands([
+        BotCommand("start", "Bot ko chalu karein"),
+        BotCommand("download", "DiskWala link se video download karein"),
+        BotCommand("help", "Bot use karne ka tarika dekhein")
+    ])
+except Exception as e:
+    print(f"Command registration warning: {e}")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
@@ -17,7 +43,6 @@ HEADERS = {
 
 def extract_diskwala_video(share_url):
     try:
-        # Link se video ID nikalna
         match = re.search(r'diskwala\.com/(?:app|web|share)/([a-zA-Z0-9_-]+)', share_url)
         if not match:
             match = re.search(r'diskwala\.com/([a-zA-Z0-9_-]+)', share_url)
@@ -26,16 +51,13 @@ def extract_diskwala_video(share_url):
 
         video_id = match.group(1)
         session = requests.Session()
-        
-        # Page fetch karke direct media/m3u8 ya mp4 link dhundhna
         resp = session.get(share_url, headers=HEADERS, timeout=15)
         html = resp.text
 
-        # Direct MP4 ya M3U8 stream pattern check
         mp4_match = re.search(r'(https?://[^\s"\'<>]+?\.mp4[^\s"\'<>]*)', html)
         m3u8_match = re.search(r'(https?://[^\s"\'<>]+?\.m3u8[^\s"\'<>]*)', html)
         title_match = re.search(r'<title>(.*?)</title>', html, re.IGNORECASE)
-        
+
         title = title_match.group(1).replace("- DiskWala", "").strip() if title_match else f"DiskWala_Video_{video_id}"
 
         if mp4_match:
@@ -43,7 +65,6 @@ def extract_diskwala_video(share_url):
         elif m3u8_match:
             return {"title": title, "url": m3u8_match.group(1).replace("\\u0026", "&"), "type": "HLS Stream"}
 
-        # Agar API endpoint JSON mein chhupa ho
         api_url = f"https://api.diskwala.com/api/v1/file/info?id={video_id}"
         api_resp = session.get(api_url, headers=HEADERS, timeout=10)
         if api_resp.status_code == 200:
@@ -56,31 +77,18 @@ def extract_diskwala_video(share_url):
     except Exception:
         return None
 
-@bot.message_handler(commands=['start'])
-def send_welcome(message):
-    bot.reply_to(
-        message,
-        "Namaste! Mujhe koi bhi DiskWala video link bhejein, main aapko download link dunga."
-    )
-
-@bot.message_handler(func=lambda message: True)
-def handle_message(message):
-    text = message.text.strip()
-    if "diskwala.com" not in text:
-        bot.reply_to(message, "Kripya ek valid DiskWala link bhejein (jaise https://www.diskwala.com/...).")
-        return
-
-    wait_msg = bot.reply_to(message, "Video link nikala ja raha hai, thoda intezar karein...")
-    result = extract_diskwala_video(text)
+def process_link(message, url):
+    wait_msg = bot.reply_to(message, "Video link check ho raha hai, thoda intezar karein...")
+    result = extract_diskwala_video(url)
 
     if result and result.get("url"):
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("Download / Open Video", url=result["url"]))
-        
+        markup.add(InlineKeyboardButton("Download Video", url=result["url"]))
+
         caption = (
             f"**Title:** {result['title']}\n"
             f"**Format:** {result['type']}\n\n"
-            f"Download karne ke liye niche button par tap karein:"
+            f"Download karne ke liye niche button par click karein:"
         )
         bot.edit_message_text(
             chat_id=message.chat.id,
@@ -90,15 +98,54 @@ def handle_message(message):
             reply_markup=markup
         )
     else:
-        # Fallback: Web player link option
         markup = InlineKeyboardMarkup()
-        markup.add(InlineKeyboardButton("Open in Browser", url=text))
+        markup.add(InlineKeyboardButton("Open in Browser", url=url))
         bot.edit_message_text(
             chat_id=message.chat.id,
             message_id=wait_msg.message_id,
-            text="Is link par DiskWala ka app/token protection laga hai, isliye direct link extract nahi ho paya. Niche button se browser mein kholein:",
+            text="Is link par DiskWala ka protection laga hai, direct download link extract nahi ho paya. Niche button se browser mein kholein:",
             reply_markup=markup
         )
 
-print("Bot chal raha hai...")
-bot.infinity_polling()
+@bot.message_handler(commands=['start'])
+def send_welcome(message):
+    bot.reply_to(
+        message,
+        "Namaste! Mujhe koi bhi DiskWala video link bhejein (ya `/download link` likhein), main aapko download option dunga.",
+        parse_mode="Markdown"
+    )
+
+@bot.message_handler(commands=['help'])
+def send_help(message):
+    bot.reply_to(
+        message,
+        "**Use karne ka tarika:**\n1. DiskWala app ya website se video ka link copy karein.\n2. Yahan seedha link paste karke send karein.\n3. Bot aapko **Download Video** button dega.",
+        parse_mode="Markdown"
+    )
+
+@bot.message_handler(commands=['download'])
+def download_command(message):
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or "diskwala.com" not in parts[1]:
+        bot.reply_to(message, "Command ke saath link bhi bhejein. Jaise:\n`/download https://www.diskwala.com/...`", parse_mode="Markdown")
+        return
+    process_link(message, parts[1].strip())
+
+@bot.message_handler(func=lambda message: True)
+def handle_all_messages(message):
+    if not message.text:
+        return
+    text = message.text.strip()
+    if "diskwala.com" in text:
+        url_match = re.search(r'(https?://[^\s]*diskwala\.com[^\s]*)', text)
+        if url_match:
+            process_link(message, url_match.group(1))
+        else:
+            bot.reply_to(message, "Valid DiskWala link nahi mila.")
+    else:
+        bot.reply_to(message, "Kripya DiskWala video ka link bhejein.")
+
+if __name__ == "__main__":
+    threading.Thread(target=run_health_server, daemon=True).start()
+    print("Bot chal raha hai...")
+    bot.infinity_polling(skip_pending=True)
